@@ -1476,6 +1476,14 @@ export class TmuxPipeBackend implements SessionBackend {
     return this.pasteBuffer(text, false);
   }
 
+  sendUnbracketedText(text: string): boolean {
+    // tmux 3.8 sanitizes C-s in paste buffers to the printable text ^S,
+    // including raw (-r) pastes. Keep the payload buffered, but deliver the
+    // native submit byte as literal keys in the same guarded server batch.
+    const submitKey = text.endsWith('\x13') ? '\x13' : undefined;
+    return this.pasteBuffer(submitKey ? text.slice(0, -1) : text, false, true, submitKey);
+  }
+
   /** The framed paste is one tmux command batch; Enter follows as a second,
    * back-to-back tmux call. Send ESC markers as literal keys: newer servers
    * sanitize ESC inside buffers.
@@ -1505,15 +1513,15 @@ export class TmuxPipeBackend implements SessionBackend {
     });
   }
 
-  private pasteBuffer(text: string, submit: boolean): boolean {
+  private pasteBuffer(text: string, submit: boolean, unbracketed = false, literalSubmitKey?: string): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
     const bufferName = `botmux-${randomBytes(8).toString('hex')}`;
     return this.guardedSend('paste-buffer', () => {
       // Empty load-buffer creates no buffer: paste-buffer would abort after
       // the opening marker. Queue the entire empty frame as literal keys.
-      if (submit && text.length === 0) {
+      if ((submit || literalSubmitKey) && text.length === 0) {
         execFileSync('tmux', [...this.tmuxArgs,
-          'send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[200~\x1b[201~'], {
+          'send-keys', '-t', this.paneTarget, '-l', '--', literalSubmitKey ?? '\x1b[200~\x1b[201~'], {
           stdio: 'ignore',
           timeout: 5000,
           env: tmuxEnv(),
@@ -1541,9 +1549,13 @@ export class TmuxPipeBackend implements SessionBackend {
         // ESC[201~ in order; a corpse gets the marker and the server survives.
         // send-keys into a corpse is harmless (dropped), so the frame markers
         // stay outside the guard and need no nested quoting.
+        const rawPaste = ['paste-buffer', '-b', bufferName, '-t', this.paneTarget, '-d', submit || unbracketed ? '-r' : '-p'].map(tmuxQuote).join(' ');
+        const pasteAndSubmit = literalSubmitKey
+          ? rawPaste + ' ; ' + ['send-keys', '-t', this.paneTarget, '-l', '--', literalSubmitKey].map(tmuxQuote).join(' ')
+          : rawPaste;
         const guardedPaste = ['if-shell', '-F', '-t', this.paneTarget, '#{pane_dead}',
           `display-message -p ${PASTE_REFUSED_DEAD_PANE}`,
-          ['paste-buffer', '-b', bufferName, '-t', this.paneTarget, '-d', submit ? '-r' : '-p'].map(tmuxQuote).join(' ')];
+          pasteAndSubmit];
         const commands = submit
           ? ['send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[200~', ';',
             ...guardedPaste, ';', 'send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[201~']
