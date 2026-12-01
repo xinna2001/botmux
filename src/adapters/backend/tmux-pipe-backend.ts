@@ -1477,7 +1477,16 @@ export class TmuxPipeBackend implements SessionBackend {
   }
 
   sendUnbracketedText(text: string): boolean {
-    return this.pasteBuffer(text, false, true);
+    const version = getTmuxVersionCached();
+    // Older servers lack send-keys -H; preserve their existing raw-buffer path.
+    if (version !== null && !tmuxVersionAtLeast(version, 3, 0)) return this.pasteBuffer(text, false, true);
+    // Recent tmux versions turn control bytes in a pasted buffer into caret
+    // text (Ctrl+S becomes "^S"). Doubao's literal submit ends in Ctrl+S:
+    // keep the large printable body in a raw buffer, but deliver the trailing
+    // control bytes as hex keys in the SAME server command batch.
+    const tail = /[\x00-\x1f\x7f]+$/.exec(text)?.[0] ?? '';
+    const hexKeys = [...Buffer.from(tail)].map(byte => byte.toString(16).padStart(2, '0'));
+    return this.pasteBuffer(text.slice(0, text.length - tail.length), false, true, hexKeys);
   }
 
   /** The framed paste is one tmux command batch; Enter follows as a second,
@@ -1509,10 +1518,16 @@ export class TmuxPipeBackend implements SessionBackend {
     });
   }
 
-  private pasteBuffer(text: string, submit: boolean, unbracketed = false): boolean {
+  private pasteBuffer(text: string, submit: boolean, unbracketed = false, hexTail: readonly string[] = []): boolean {
     if (this.exited || !this.preparePaneForWrite()) return false;
     const bufferName = `botmux-${randomBytes(8).toString('hex')}`;
     return this.guardedSend('paste-buffer', () => {
+      if (text.length === 0 && hexTail.length > 0) {
+        execFileSync('tmux', [...this.tmuxArgs, 'send-keys', '-t', this.paneTarget, '-H', ...hexTail], {
+          stdio: 'ignore', timeout: 5000, env: tmuxEnv(),
+        });
+        return;
+      }
       // Empty load-buffer creates no buffer: paste-buffer would abort after
       // the opening marker. Queue the entire empty frame as literal keys.
       if (submit && text.length === 0) {
@@ -1551,7 +1566,9 @@ export class TmuxPipeBackend implements SessionBackend {
         const commands = submit
           ? ['send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[200~', ';',
             ...guardedPaste, ';', 'send-keys', '-t', this.paneTarget, '-l', '--', '\x1b[201~']
-          : guardedPaste;
+          : hexTail.length > 0
+            ? [...guardedPaste, ';', 'send-keys', '-t', this.paneTarget, '-H', ...hexTail]
+            : guardedPaste;
         const printed = execFileSync('tmux', [...this.tmuxArgs, ...commands], {
           encoding: 'utf-8',
           stdio: ['ignore', 'pipe', 'ignore'],
