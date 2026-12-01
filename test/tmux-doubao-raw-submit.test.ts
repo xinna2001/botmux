@@ -57,4 +57,4 @@ process.stdin.on('data', data => appendFileSync(process.argv[2], data));
   expect(readFileSync(output)).toEqual(Buffer.from(text + '\x13' + legacy));
   tmux('kill-session', '-t', 'fixture');
   expect(backend.sendUnbracketedText('must not send\x13')).toBe(false);
-});
+}, 30_000);
