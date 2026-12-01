@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { child, finishFirstTurn, pause, root, sessionName, startScenario, tmuxAvailable, tmuxEnv } from './helpers/worker-doubao-scenario.js';
 import { WorkerOutputJournal } from '../src/services/worker-output-journal.js';
 import { WebSocket } from './helpers/node-ws.js';
+import { doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
 
 describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input accepted while the CLI is busy', () => {
   it.each(['tmux', 'pty'] as const)('recovers repeated Web-terminal input after export-only recovery on %s', async backend => {
@@ -65,6 +66,26 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     expect(s.finals('om_turn_3').map(msg => (msg as { content: string }).content)).toEqual(['LARGE_INPUT_ANSWER']);
     expect(s.pastes('large input ends here')).toBe(1);
   }, 90_000);
+
+  it('keeps the full 60s recovery window when a transient export outage crosses the legacy 20s watchdog', async () => {
+    const s = startScenario({ fresh: true, exportOnly: true });
+    await s.waitUntil(() => s.assignmentText().includes('first task'), 'first native start', 30_000);
+    const readyBefore = s.messages.filter(msg => msg.type === 'prompt_ready').length;
+    s.control('export-error');
+    s.control('finish-1', 'RECOVERED_AFTER_LEGACY_WATCHDOG');
+    await s.waitUntil(() => s.messages.filter(msg => msg.type === 'prompt_ready').length > readyBefore,
+      'idle with export temporarily unavailable', 30_000);
+    await pause(24_000);
+    expect(s.finals('om_turn_1')).toEqual([]);
+    expect(s.messages.filter(msg => msg.type === 'turn_terminal' && msg.turnId === 'om_turn_1')).toEqual([]);
+    s.clear('export-error');
+    await s.waitUntil(() => s.finals('om_turn_1').length > 0, 'answer after export recovery', 20_000);
+    await pause(1_500);
+    expect(s.finals('om_turn_1').map(msg => (msg as { content: string }).content))
+      .toEqual(['RECOVERED_AFTER_LEGACY_WATCHDOG']);
+    expect(s.messages.filter(msg => msg.type === 'turn_terminal' && msg.turnId === 'om_turn_1'))
+      .toEqual([expect.objectContaining({ status: 'completed' })]);
+  }, 80_000);
 
   it('never treats an opaque collapsed control-bearing paste as proof of the complete draft', async () => {
     const s = startScenario({ fresh: true, exportOnly: true });
@@ -145,6 +166,43 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     expect(s.finals('om_turn_3').map(msg => (msg as { content: string }).content)).toEqual(['AFTER_EXPIRED_PASTE']);
   }, 150_000);
 
+  it('uses exact export recovery beyond 4 MiB after the persistent source barrier, even with a healthy native final', async () => {
+    const s = startScenario({ fresh: true, exportOnly: true });
+    await finishFirstTurn(s);
+    expect(doubaoExportOwnsTerminals(s.dataDir, s.trajectory)).toBe(true);
+    const exportFile = join(s.ctlDir, 'export.json');
+    const exportLog = join(s.ctlDir, 'exports.log');
+    const exportsBefore = readFileSync(exportLog, 'utf8').trim().split('\n').filter(Boolean).length;
+    const assignment = join(dirname(s.trajectory), 'assignment.md');
+    const historicalInput = 'historical large turn\n' + 'x'.repeat(4 * 1024 * 1024);
+    appendFileSync(assignment, `## [2026-01-02T00:00:00Z] 需求\n${historicalInput}\n\n`);
+    // The second turn has BOTH a healthy native final and a valid export. The
+    // deliberately different export text proves which source was delivered.
+    s.clear('export-only');
+    s.sendMessage('om_turn_2', 'second task beyond aggregate history cap');
+    await s.waitUntil(() => s.assignmentText().includes('second task beyond aggregate history cap'),
+      'second native proof beyond 4 MiB', 30_000);
+    s.control('finish-2', 'NATIVE_FINAL_MUST_NOT_BYPASS_BARRIER');
+    await s.waitUntil(() => readFileSync(s.trajectory, 'utf8').includes('NATIVE_FINAL_MUST_NOT_BYPASS_BARRIER'),
+      'healthy native final on disk', 10_000);
+    await s.waitUntil(() => {
+      try { return JSON.parse(readFileSync(exportFile, 'utf8'))[1]?.response === 'NATIVE_FINAL_MUST_NOT_BYPASS_BARRIER'; }
+      catch { return false; }
+    }, 'native export response', 10_000);
+    const exported = JSON.parse(readFileSync(exportFile, 'utf8'));
+    exported[1].response = 'SAFE_EXPORT_BEYOND_4_MIB';
+    exported.splice(1, 0, { query: historicalInput, response: 'HISTORICAL_ANSWER' });
+    writeFileSync(exportFile, JSON.stringify(exported));
+    await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'safe answer beyond 4 MiB', 30_000);
+    await pause(2_000);
+    expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content))
+      .toEqual(['SAFE_EXPORT_BEYOND_4_MIB']);
+    const exportsAfter = readFileSync(exportLog, 'utf8').trim().split('\n').filter(Boolean).length;
+    expect(exportsAfter).toBeGreaterThan(exportsBefore);
+    expect(s.messages.filter(msg => msg.type === 'turn_terminal' && msg.turnId === 'om_turn_2'))
+      .toEqual([expect.objectContaining({ status: 'completed' })]);
+  }, 90_000);
+
   it('export recovery survives an observer reattach without submitting the pending input again', async () => {
     const s = startScenario({ fresh: true, exportOnly: true });
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'native input proof', 30_000);
@@ -161,6 +219,40 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     await pause(2_000);
     expect(s.finals('om_turn_1').map(msg => (msg as { content: string }).content)).toEqual(['ANSWER_AFTER_REATTACH']);
     expect(s.pastes('first task')).toBe(1);
+  }, 90_000);
+
+  it('export recovery beyond 4 MiB survives an observer reattach with the exact pending owner', async () => {
+    const s = startScenario({ fresh: true, exportOnly: true });
+    await finishFirstTurn(s);
+    const historicalInput = 'historical large turn\n' + 'x'.repeat(4 * 1024 * 1024);
+    appendFileSync(join(dirname(s.trajectory), 'assignment.md'),
+      `## [2026-01-02T00:00:00Z] 需求\n${historicalInput}\n\n`);
+    s.sendMessage('om_turn_2', 'pending second task after long history');
+    await s.waitUntil(() => s.assignmentText().includes('pending second task after long history'), 'second native start', 30_000);
+    await s.waitUntil(() => {
+      try {
+        const journal = JSON.parse(readFileSync(join(s.dataDir, 'turn-marks', `${s.sessionId}.json.structured`), 'utf8'));
+        return journal.pending.some((turn: { turnId: string; nativeUserProof?: unknown }) =>
+          turn.turnId === 'om_turn_2' && turn.nativeUserProof);
+      } catch { return false; }
+    }, 'second native proof persisted');
+    await s.restartObserver();
+    await s.waitUntil(() => s.messages.filter(msg => msg.type === 'ready').length >= 2, 'observer reattached');
+    s.control('finish-2', 'ANSWER_AFTER_LONG_HISTORY_REATTACH');
+    const exportFile = join(s.ctlDir, 'export.json');
+    await s.waitUntil(() => {
+      try { return JSON.parse(readFileSync(exportFile, 'utf8'))[1]?.response === 'ANSWER_AFTER_LONG_HISTORY_REATTACH'; }
+      catch { return false; }
+    }, 'export answer after reattach', 10_000);
+    const exported = JSON.parse(readFileSync(exportFile, 'utf8'));
+    exported.splice(1, 0, { query: historicalInput, response: 'HISTORICAL_ANSWER' });
+    writeFileSync(exportFile, JSON.stringify(exported));
+    await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'pending answer recovered after reattach', 30_000);
+    await pause(1_500);
+    expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content))
+      .toEqual(['ANSWER_AFTER_LONG_HISTORY_REATTACH']);
+    expect(s.messages.filter(msg => msg.type === 'turn_terminal' && msg.turnId === 'om_turn_2'))
+      .toEqual([expect.objectContaining({ status: 'completed' })]);
   }, 90_000);
 
   it.each(['tmux', 'pty'] as const)('export recovery collects a fresh tool-less first answer once on %s, including consecutive turns and late logs', async backend => {
