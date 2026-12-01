@@ -337,6 +337,8 @@ export interface DoubaoExportFrontier {
   queryHistoryHash: string;
   targetQueryHash: string;
   index: number;
+  capturedQuerySha256?: string;
+  capturedQueryPrefixHash?: string;
 }
 
 /** Export has no message ids. Only a complete, unchanged assignment history

@@ -537,7 +537,11 @@ import type { AskQuestion, AskResult } from './core/ask-types.js';
 import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingAsyncQuestionVisible, parseTraexQuestionPage, traexQuestionSignature, traexQuestionState, type TraexQuestionPage } from './utils/traex-question-page.js';
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid } from './services/coco-transcript.js';
-import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/doubao-transcript.js';
+import { doubaoTrajectoryPathForSession, doubaoLiveUser, doubaoExportAnswer } from './services/doubao-transcript.js';
+import { doubaoCaptureProofPath, readDoubaoCaptureProof, bindDoubaoCaptureProof, doubaoCaptureSources, doubaoCapturedFrontier, doubaoCapturedAnswer, type DoubaoCaptureOwner, type DoubaoCaptureProof } from './services/doubao-capture-proof.js';
+import { doubaoSessionRoots } from './adapters/cli/doubao.js';
+import { listDoubaoSessions } from './services/doubao-session-catalogue.js';
+import { readDurableProcessIdentity } from './utils/process-identity.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
@@ -14010,6 +14014,10 @@ let codexBridgeRolloutPath: string | undefined;
 /** Same-process marker evidence; never populated by a cold --resume spawn. */
 let doubaoRestoredExecution: { turnId: string; dispatchAttempt?: number } | undefined;
 let doubaoRestoredRuntimeIdentity: { pid: number; procStart: string; nativeSessionId: string } | undefined;
+let doubaoPendingCaptureRestore: { turnId: string; dispatchAttempt?: number } | undefined;
+let doubaoCaptureDiscoveryFlight = false;
+let doubaoCaptureDiscoveryRetryAt = 0;
+let doubaoCaptureDiagnosticAt = 0;
 let codexBridgeOffset = 0;
 /** Driver-owned incremental state of the active transcript driver (codex drain
  *  state, OMP / ebsd / antigravity provisional-terminal state). Opaque to the
@@ -19159,6 +19167,7 @@ function codexBridgeStartTimer(): void {
       // we expire an unstarted head, replay buffered successors, and emit any
       // completion created by that replay in the same call stack.
       try {
+        if (structuredBridgeIs('doubao')) void pollDoubaoCapturedInput();
         pruneExpiredStructuredHeadsAndEmit('structured bridge tick');
         if (structuredBridgeIs('doubao')) void doubaoExportRecovery.tick();
       } catch (err: any) {
@@ -19175,6 +19184,115 @@ function codexBridgeStartTimer(): void {
       }
     }
   }, 1000);
+}
+
+function currentDoubaoCaptureOwner(target = backend): DoubaoCaptureOwner | undefined {
+  if (!sessionId || !process.env.SESSION_DATA_DIR || !target || backend !== target
+    || lastInitConfig?.cliId !== 'doubao' || lastInitConfig.adoptMode || cliRestartInProgress
+    || !['pty', 'tmux'].includes(effectiveBackendType) || lastResolvedSandboxMode === 'scratch') return;
+  const attested = localAttestedCliProcess;
+  if (!attested || attested.cliSpawnGeneration !== cliSpawnGeneration
+    || readProcessStartIdentity(attested.cliPid) !== attested.cliProcStart) return;
+  const procStart = readDurableProcessIdentity(attested.cliPid);
+  if (!procStart) return;
+  const spawn = cliSpawnGeneration, interrupt = cliInterruptGeneration, web = webTerminalInputGeneration;
+  return { dataDir: process.env.SESSION_DATA_DIR, sessionId, workingDir: lastInitConfig.workingDir,
+    generation: `${spawn}:${interrupt}:${web}`, pid: attested.cliPid, procStart,
+    current: () => backend === target && !closeRequested && !cliRestartInProgress && process.connected !== false
+      && cliSpawnGeneration === spawn && cliInterruptGeneration === interrupt
+      && webTerminalInputGeneration === web && !webTerminalInputWireDirty()
+      && readDurableProcessIdentity(attested.cliPid) === procStart };
+}
+
+function activateDoubaoCapturedInput(proof: DoubaoCaptureProof, query: string, owner: DoubaoCaptureOwner): boolean {
+  if (!proof.native || !owner.current() || createHash('sha256').update(query).digest('hex') !== proof.querySha256) return false;
+  const proofPath = doubaoCaptureProofPath(owner.dataDir, owner.sessionId, proof.turnId, proof.dispatchAttempt);
+  if (!doubaoCapturedFrontier(proofPath, owner, proof.turnId, proof.dispatchAttempt, proof.native.path)) return false;
+  let turn = codexBridgeQueue.peek().find(row => row.turnId === proof.turnId && row.dispatchAttempt === proof.dispatchAttempt);
+  if (!turn && doubaoPendingCaptureRestore?.turnId === proof.turnId
+    && doubaoPendingCaptureRestore.dispatchAttempt === proof.dispatchAttempt
+    && markerQueuedTurnStillLive(doubaoPendingCaptureRestore)) {
+    codexBridgeQueue.mark(proof.turnId, query, proof.createdAt, proof.dispatchAttempt);
+    turn = codexBridgeQueue.peek().find(row => row.turnId === proof.turnId && row.dispatchAttempt === proof.dispatchAttempt);
+  }
+  if (!turn || turn.finalText !== undefined || turn.started) return false;
+  const path = proof.native.path;
+  if (!proof.native.catalogueCwd && !doubaoCaptureSources(doubaoSessionRoots()).some(source => source.sid === proof.native!.sid
+    && source.directory === proof.native!.directory)) return false;
+  commitDoubaoExportMode(config.session.dataDir, path);
+  if (!owner.current()) return false;
+  persistCliSessionId(proof.native.sid);
+  if (codexBridgeFallbackActive() && codexBridgeRolloutPath !== path) codexBridgeAttach(path, 'fresh-empty');
+  codexBridgeQueue.setSubmittedInputText(proof.turnId, query, proof.dispatchAttempt);
+  codexBridgeQueue.ingest([{ kind: 'user', uuid: doubaoCaptureProofPath(owner.dataDir, owner.sessionId,
+    proof.turnId, proof.dispatchAttempt), text: query, timestampMs: proof.createdAt, sourceSessionId: proof.native.sid }]);
+  const procStart = readProcessStartIdentity(owner.pid);
+  if (procStart) doubaoRestoredRuntimeIdentity = { pid: owner.pid, procStart, nativeSessionId: proof.native.sid };
+  doubaoPendingCaptureRestore = undefined;
+  checkpointStructuredBridgeRecovery(true);
+  return true;
+}
+
+/** A late native session may be created after the adapter's short receipt wait.
+ * Only a durable proof for bytes actually sent may renew the bounded pre-start
+ * lease; polling never resends input and never claims start from screen text. */
+async function pollDoubaoCapturedInput(): Promise<void> {
+  let pending = codexBridgeQueue.peek().find(turn => !turn.started && turn.finalText === undefined);
+  const restoring = doubaoPendingCaptureRestore ?? doubaoRestoredExecution;
+  if (!pending && restoring && (currentBotmuxTurnId !== restoring.turnId
+    || currentBotmuxDispatchAttempt !== restoring.dispatchAttempt || !markerQueuedTurnStillLive(restoring))) return;
+  const identity = pending ?? restoring;
+  if (!identity) return;
+  const diagnostic = process.env.RIHO_CAPTURE_DIAGNOSTICS === '1' && Date.now() - doubaoCaptureDiagnosticAt >= 5_000;
+  if (diagnostic) doubaoCaptureDiagnosticAt = Date.now();
+  const activeOwner = currentDoubaoCaptureOwner();
+  if (!activeOwner) { if (diagnostic) log('Captured input diagnostic: process owner unavailable'); return; }
+  const restoringThisTurn = !!restoring && (!pending || pending.restoredFromJournal === true)
+    && identity.turnId === restoring.turnId && identity.dispatchAttempt === restoring.dispatchAttempt
+    && currentBotmuxTurnId === restoring.turnId && currentBotmuxDispatchAttempt === restoring.dispatchAttempt
+    && markerQueuedTurnStillLive(restoring);
+  const owner: DoubaoCaptureOwner = restoringThisTurn ? {
+    ...activeOwner, allowGenerationRecovery: true,
+    current: () => activeOwner.current() && currentBotmuxTurnId === restoring!.turnId
+      && currentBotmuxDispatchAttempt === restoring!.dispatchAttempt && markerQueuedTurnStillLive(restoring!),
+  } : activeOwner;
+  const path = doubaoCaptureProofPath(owner.dataDir, owner.sessionId, identity.turnId, identity.dispatchAttempt);
+  const proof = readDoubaoCaptureProof(path, owner, identity.turnId, identity.dispatchAttempt);
+  if (!proof) { if (diagnostic) log('Captured input diagnostic: durable proof unavailable for current generation'); return; }
+  if (diagnostic) log(`Captured input diagnostic: sourceRoots=${doubaoSessionRoots().length} baseline=${proof.baseline.length} bound=${!!proof.native}`);
+  if (!pending && restoring) {
+    // Reconstruct only the already-authorized pending mark, never a started
+    // execution. Its private nonce/full digest still needs a native query match.
+    codexBridgeQueue.mark(restoring.turnId, '', proof.createdAt, restoring.dispatchAttempt);
+    pending = codexBridgeQueue.peek().find(turn => turn.turnId === restoring.turnId
+      && turn.dispatchAttempt === restoring.dispatchAttempt);
+    if (!pending) return;
+    pending.wholeInputHash = proof.inputHash;
+    pending.restoredFromJournal = true;
+    doubaoPendingCaptureRestore = restoring;
+  }
+  if (Date.now() - proof.createdAt > 5 * 60_000) return;
+  if (pending) codexBridgeQueue.refreshUnstartedHeadAttributionLease(Date.now(), 5 * 60_000,
+    turn => turn === pending);
+  if (doubaoCaptureDiscoveryFlight || Date.now() < doubaoCaptureDiscoveryRetryAt) return;
+  doubaoCaptureDiscoveryFlight = true; doubaoCaptureDiscoveryRetryAt = Date.now() + 5_000;
+  try {
+    const bound = await bindDoubaoCaptureProof(path, owner, identity.turnId, identity.dispatchAttempt,
+      doubaoSessionRoots(), proof.native?.sid ?? inputDeliveryObservedCliSessionId,
+      (sid, sha) => exportDoubaoSession(cliAdapter!.resolvedBin, sid, {
+        cwd: lastInitConfig?.workingDir, env: { ...redactChildEnv(process.env), DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+        targetIndex: 0, rowCount: proof.native ? Math.max(proof.native.queryCount, 4) : 4, targetQuerySha256: sha,
+      }).then((snapshot: any) => {
+        if (process.env.RIHO_CAPTURE_DIAGNOSTICS === '1') log(`Captured export snapshot: queries=${snapshot?.queryCount ?? 'unknown'} matches=${snapshot?.targetMatches ?? 'unknown'}`);
+        return snapshot;
+      }), () => listDoubaoSessions(cliAdapter!.resolvedBin, {
+        cwd: lastInitConfig?.workingDir, env: { ...redactChildEnv(process.env), DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+      }));
+    if (bound?.capturedQuery && owner.current()) activateDoubaoCapturedInput(bound, bound.capturedQuery, owner);
+  } catch (error: any) {
+    if (process.env.RIHO_CAPTURE_DIAGNOSTICS === '1') log(`Captured native export retry: ${error?.message ?? 'unavailable'}`);
+  }
+  finally { doubaoCaptureDiscoveryFlight = false; }
 }
 
 function doubaoExportRecoveryAvailable(): boolean {
@@ -19215,6 +19333,7 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
     cwd: lastInitConfig?.workingDir,
     env: { ...redactChildEnv(process.env), ...lastInitConfig?.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
     targetIndex: frontier.index, rowCount: frontier.queryCount,
+    ...(frontier.capturedQuerySha256 ? { targetQuerySha256: frontier.capturedQuerySha256 } : {}),
   }).catch(error => {
     log(`Doubao export failed: ${error.message}`);
     throw error;
@@ -19222,6 +19341,14 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
   commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
   settle: settleDoubaoExportTurn,
   expire: expireDoubaoExportTurn,
+  frontier: (view, turn) => {
+    const owner = currentDoubaoCaptureOwner();
+    return owner ? doubaoCapturedFrontier(
+      doubaoCaptureProofPath(owner.dataDir, owner.sessionId, turn.turnId, turn.dispatchAttempt),
+      owner, turn.turnId, turn.dispatchAttempt, view.path) : undefined;
+  },
+  answer: (frontier, exported) => frontier.capturedQuerySha256
+    ? doubaoCapturedAnswer(frontier, exported) : doubaoExportAnswer(frontier, exported),
 });
 
 function expireDoubaoExportTurn(turn: CodexPendingTurn): boolean {
@@ -19496,6 +19623,16 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           && proof.trajectoryOffset >= 0 && proof.trajectoryOffset <= traj.newOffset
           && traj.newOffset - proof.trajectoryOffset <= 64 * 1024 * 1024;
         const user = validFrontier ? doubaoLiveUser(rolloutPath, proof) : undefined;
+        if (!user) {
+          const activeCaptureOwner = currentDoubaoCaptureOwner();
+          const captureOwner = activeCaptureOwner ? { ...activeCaptureOwner, allowGenerationRecovery: true as const } : undefined;
+          const captured = captureOwner ? readDoubaoCaptureProof(
+            doubaoCaptureProofPath(captureOwner.dataDir, captureOwner.sessionId, restored.turnId, restored.dispatchAttempt),
+            captureOwner, restored.turnId, restored.dispatchAttempt) : undefined;
+          if (captured?.native?.path === realpathSync(rolloutPath)) {
+            doubaoPendingCaptureRestore = restored;
+          }
+        }
         if (!user) log('Doubao bridge recovery skipped (missing exact native owner/frontier proof)');
         if (user) {
           // Progress written during the detach still belongs to this owner.
@@ -33105,7 +33242,14 @@ async function flushPending(): Promise<void> {
                   pendingMessages.splice(committedIndex, 1);
                   return true;
                 } } : {}),
-                onInputPrepared: content => { submittedText = content; },
+                onInputPrepared: content => {
+                  submittedText = content;
+                  if (lastInitConfig?.cliId === 'doubao' && bridgeTurnId) {
+                    codexBridgeQueue.setSubmittedInputText(bridgeTurnId, content, item.dispatchAttempt);
+                  }
+                },
+                ...(lastInitConfig?.cliId === 'doubao' && currentDoubaoCaptureOwner(writeBackend)
+                  ? { doubaoCapture: currentDoubaoCaptureOwner(writeBackend)! } : {}),
                 ...(lastInitConfig?.cliId === 'codex'
                   && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
                   ? { correlateTranscript: true as const } : {}),
@@ -33554,7 +33698,22 @@ async function flushPending(): Promise<void> {
       // (Claude's pid file, Codex's history). Done independently of submit
       // outcome — the rotation is real even when the current Enter didn't
       // land, and we want next-resume to use the right id.
-      if (result?.cliSessionId) {
+      let capturedDoubaoProof: ReturnType<typeof readDoubaoCaptureProof>;
+      if (result?.doubaoCaptureProofPath && bridgeTurnId) {
+        const owner = currentDoubaoCaptureOwner(writeBackend);
+        capturedDoubaoProof = owner ? readDoubaoCaptureProof(result.doubaoCaptureProofPath,
+          owner, bridgeTurnId, item.dispatchAttempt) : undefined;
+        if (!capturedDoubaoProof?.native
+          || capturedDoubaoProof.querySha256 !== createHash('sha256').update(submittedText).digest('hex')) {
+          result = { submitted: false };
+        } else {
+          if (!owner || !doubaoCapturedFrontier(result!.doubaoCaptureProofPath!, owner, bridgeTurnId,
+            item.dispatchAttempt, capturedDoubaoProof.native.path)
+            || !capturedDoubaoProof.native.catalogueCwd && !doubaoCaptureSources(doubaoSessionRoots()).some(source => source.sid === capturedDoubaoProof!.native!.sid
+              && source.directory === capturedDoubaoProof!.native!.directory)) result = { submitted: false };
+        }
+      }
+      if (result?.cliSessionId && !capturedDoubaoProof) {
         if (lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput) {
           const preserveLiveTurn = shouldPreserveAntigravitySubmittedTurn(bridgeTurnId);
           applyAuthoritativeAntigravitySessionId(result.cliSessionId, preserveLiveTurn ? { preserveLiveTurn: true } : {});
@@ -33569,6 +33728,12 @@ async function flushPending(): Promise<void> {
         codexBridgeNoteUnprovenCliSessionId(result.unprovenCliSessionId, {
           turnId: item.turnId, bridgeTurnId, dispatchAttempt: item.dispatchAttempt,
         });
+      }
+      if (result?.submitted && capturedDoubaoProof?.native && bridgeTurnId
+        && codexBridgeQueue.peek().some(turn => turn.turnId === bridgeTurnId
+          && turn.dispatchAttempt === item.dispatchAttempt && !turn.started && turn.finalText === undefined)) {
+        const owner = currentDoubaoCaptureOwner(writeBackend);
+        if (owner) activateDoubaoCapturedInput(capturedDoubaoProof, submittedText, owner);
       }
       // Exact owned history match: the model's own log holds this input.
       // Sent after any session id persistence so the daemon resolves the

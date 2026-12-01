@@ -30,6 +30,9 @@ export { DOUBAO_BUSY_FOOTER };
 
 import { delay } from '../../utils/timing.js';
 import { DOUBAO_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
+import { bindDoubaoCaptureProof, doubaoCaptureSources, persistDoubaoCaptureProof, readDoubaoCaptureProof, doubaoCapturedFrontier, markDoubaoCaptureWritten, type DoubaoNativeSource } from '../../services/doubao-capture-proof.js';
+import { listDoubaoSessions } from '../../services/doubao-session-catalogue.js';
+import { exportDoubaoSession } from '../../services/doubao-export-recovery.js';
 
 /** Doubao session ids are decimal snowflakes (`38450922917357570`). `--resume`
  *  with anything else fails at the IM layer (`Invalid request parameters` /
@@ -590,6 +593,7 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
   let launch: {
     capture?: { id: string; sinceMs?: number; windowBytes: number };
     sessionId?: string;
+    baseline?: DoubaoNativeSource[];
   } = {};
   return {
     id: 'doubao',
@@ -610,6 +614,7 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       // predicted reattach that a backend later turns into a fresh spawn.
       // Inputs from one launch share the id so delayed turns remain recoverable.
       launch = preciseResume ? { sessionId: resumeSessionId } : {
+        baseline: doubaoCaptureSources(doubaoSessionRoots()),
         capture: {
           id: randomBytes(16).toString('hex'),
           sinceMs: undefined,
@@ -645,9 +650,13 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
     async writeInput(pty: PtyHandle, content: string, context) {
       const current = launch;
       const launchCapture = current.capture;
-      const submittedContent = launchCapture
-        ? doubaoContentWithCaptureId(content, launchCapture.id)
+      const ownedCaptureId = context?.doubaoCapture && context.turnId && doubaoSessionMarkerFromContent(content)
+        ? randomBytes(16).toString('hex') : undefined;
+      const captureId = ownedCaptureId ?? launchCapture?.id;
+      const capturedContent = captureId
+        ? doubaoContentWithCaptureId(content, captureId)
         : content;
+      const submittedContent = ownedCaptureId ? capturedContent.replace(/\r\n?/g, '\n') : capturedContent;
       const startedAt = Date.now();
       if (launchCapture) {
         // A later input must still be able to recover an earlier, longer turn
@@ -694,6 +703,47 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       if (!initialScreen || doubaoComposerState(initialScreen) !== 'empty') {
         return { submitted: false, failureReason: 'Doubao input box is not confirmed empty; no paste or Enter was sent.' };
       }
+      context?.onInputPrepared?.(submittedContent);
+      const proofPath = ownedCaptureId && context?.doubaoCapture && context.turnId
+        ? persistDoubaoCaptureProof(context.doubaoCapture, context.turnId, context.dispatchAttempt,
+          submittedContent, ownedCaptureId, current.baseline ?? []) : undefined;
+      if (proofPath && context?.doubaoCapture && context.turnId) {
+        const assignmentReceipt = receipt;
+        receipt = () => {
+          if (current !== launch || context.submitGuard?.current() === false) return false;
+          const captured = readDoubaoCaptureProof(proofPath, context.doubaoCapture!, context.turnId!, context.dispatchAttempt);
+          if (!captured?.native || !doubaoCapturedFrontier(proofPath, context.doubaoCapture!, context.turnId!,
+            context.dispatchAttempt, captured.native.path)) return assignmentReceipt();
+          // A background exact-query receipt must also finish the original
+          // write wait, before its final can release a successor into that wait.
+          current.sessionId = captured.native.sid; current.capture = undefined;
+          return { submitted: true, ownershipProven: true, cliSessionId: captured.native.sid,
+            doubaoCaptureProofPath: proofPath };
+        };
+      }
+      const finishReceipt = async () => {
+        const ordinary = await awaitDoubaoSubmitReceipt(pty, receipt, {
+          budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
+          ...deps.submitClock,
+        });
+        if (ordinary?.submitted || !proofPath || !context?.doubaoCapture || !context.turnId
+          || current !== launch || context.submitGuard?.current() === false) return ordinary;
+        try {
+          const proof = await bindDoubaoCaptureProof(proofPath, context.doubaoCapture,
+            context.turnId, context.dispatchAttempt, doubaoSessionRoots(), current.sessionId,
+            (sid, sha) => exportDoubaoSession(this.resolvedBin, sid, {
+              targetIndex: 0, rowCount: 4, targetQuerySha256: sha,
+              env: { ...process.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+            }), () => listDoubaoSessions(this.resolvedBin, {
+              cwd: context.doubaoCapture?.workingDir, env: { ...process.env, DOUBAO_CLI_NO_UPDATE_CHECK: '1' },
+            }));
+          if (!proof?.native || current !== launch || context.submitGuard?.current() === false) return ordinary;
+          current.sessionId = proof.native.sid;
+          current.capture = undefined;
+          return { submitted: true, ownershipProven: true, cliSessionId: proof.native.sid,
+            doubaoCaptureProofPath: proofPath };
+        } catch { return ordinary; }
+      };
       // Doubao's native key parser inserts printable text synchronously; LF is
       // Ctrl+J (newline) and Ctrl+S submits even after a trailing backslash.
       // One literal write avoids both the clipboard probe and a delayed Enter
@@ -705,10 +755,11 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
         const sent = pty.sendUnbracketedText ? pty.sendUnbracketedText(input)
           : pty.sendText ? pty.sendText(input) : pty.write(input);
         if (sent === false) return { submitted: false, recheck: receipt };
-        return awaitDoubaoSubmitReceipt(pty, receipt, {
-          budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
-          ...deps.submitClock,
-        });
+        if (proofPath && context?.doubaoCapture && context.turnId) {
+          try { markDoubaoCaptureWritten(proofPath, context.doubaoCapture, context.turnId, context.dispatchAttempt, ownedCaptureId); }
+          catch { /* Durable pre-write intent plus an exact native query can still prove the write. */ }
+        }
+        return finishReceipt();
       }
       const paste = pty.pasteText && pty.sendSpecialKeys
         ? () => pty.pasteText!(submittedContent)
@@ -738,6 +789,10 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
           if (accepted && typeof accepted === 'object' && accepted.submitted) return accepted;
           const sent = pty.pasteText && pty.sendSpecialKeys ? pty.sendSpecialKeys('Enter') : pty.write('\r');
           if (sent === false) return { submitted: false, recheck: receipt };
+          if (proofPath && context?.doubaoCapture && context.turnId) {
+            try { markDoubaoCaptureWritten(proofPath, context.doubaoCapture, context.turnId, context.dispatchAttempt, ownedCaptureId); }
+            catch { /* Never replay bytes because a post-write diagnostic could not be saved. */ }
+          }
           break;
         }
         if ((screen && doubaoComposerState(screen) === 'draft') || pasteNow() >= pasteDeadline) {
@@ -749,10 +804,7 @@ export function createDoubaoAdapter(pathOverride?: string, deps: {
       // service start, see DOUBAO_SUBMIT_CAPTURE_BUDGET_MS). A capture miss
       // stays armed for the next input instead of costing the session its
       // resume id; a miss is "unverified" unless the draft is visibly stuck.
-      return awaitDoubaoSubmitReceipt(pty, receipt, {
-        budgetMs: launchCapture ? DOUBAO_SUBMIT_CAPTURE_BUDGET_MS : DOUBAO_SUBMIT_RECEIPT_BUDGET_MS,
-        ...deps.submitClock,
-      });
+      return finishReceipt();
     },
 
     // A miss whose draft is still in the composer may yet be submitted by

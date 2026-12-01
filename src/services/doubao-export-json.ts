@@ -19,6 +19,8 @@ export class DoubaoQueryHistory {
   digest(): string {
     return this.final ??= this.hash.digest('hex');
   }
+
+  prefixDigest(): string { return this.hash.copy().digest('hex'); }
 }
 
 export interface DoubaoExportSnapshot {
@@ -27,6 +29,11 @@ export interface DoubaoExportSnapshot {
   queryHistoryHash: string;
   targetQueryHash?: string;
   targetResponse?: string;
+  targetIndex?: number;
+  targetMatches?: number;
+  targetQueryPrefixHash?: string;
+  targetQuery?: string;
+  rawQueryHistoryHash?: string;
 }
 
 export function isDoubaoExportSnapshot(value: unknown): value is DoubaoExportSnapshot {
@@ -47,11 +54,17 @@ const JSON_WHITESPACE = new Set([0x20, 0x09, 0x0a, 0x0d]);
 /** Parse the top-level array one object at a time. JSON.parse still validates
  * each complete row (including escapes/nesting); the outer scanner only finds
  * its byte boundary and never guesses from a partial object. */
-export function parseDoubaoExportFile(path: string, targetIndex: number): DoubaoExportSnapshot {
+export function parseDoubaoExportFile(path: string, targetIndex: number, targetQuerySha256?: string): DoubaoExportSnapshot {
   if (!Number.isSafeInteger(targetIndex) || targetIndex < 0) throw new Error('doubao_export_invalid');
   const history = new DoubaoQueryHistory();
+  const rawHistory = createHash('sha256');
   let targetQueryHash: string | undefined;
   let targetResponse: string | undefined;
+  let selectedIndex: number | undefined;
+  let targetMatches = 0;
+  let targetQueryPrefixHash: string | undefined;
+  let targetQuery: string | undefined;
+  if (targetQuerySha256 !== undefined && !/^[a-f0-9]{64}$/.test(targetQuerySha256)) throw new Error('doubao_export_invalid');
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
@@ -79,9 +92,17 @@ export function parseDoubaoExportFile(path: string, targetIndex: number): Doubao
         throw new Error('doubao_export_invalid');
       }
       const current = history.add(record.query);
-      if (current.index === targetIndex) {
+      rawHistory.update(createHash('sha256').update(record.query).digest('hex'), 'ascii');
+      const selected = targetQuerySha256 !== undefined
+        ? createHash('sha256').update(record.query).digest('hex') === targetQuerySha256
+        : current.index === targetIndex;
+      if (selected) {
+        targetMatches++;
+        selectedIndex = current.index;
         targetQueryHash = current.hash;
         targetResponse = record.response;
+        targetQueryPrefixHash = history.prefixDigest();
+        if (targetQuerySha256 !== undefined) targetQuery = record.query;
       }
       rowParts = [];
       rowBytes = 0;
@@ -146,6 +167,13 @@ export function parseDoubaoExportFile(path: string, targetIndex: number): Doubao
       queryHistoryHash: history.digest(),
       ...(targetQueryHash !== undefined ? { targetQueryHash } : {}),
       ...(targetResponse !== undefined ? { targetResponse } : {}),
+      ...(targetQuerySha256 !== undefined ? {
+        rawQueryHistoryHash: rawHistory.digest('hex'),
+        targetMatches,
+        ...(selectedIndex !== undefined ? { targetIndex: selectedIndex } : {}),
+        ...(targetQueryPrefixHash !== undefined ? { targetQueryPrefixHash } : {}),
+        ...(targetQuery !== undefined ? { targetQuery } : {}),
+      } : {}),
     };
   } finally {
     if (fd !== undefined) closeSync(fd);

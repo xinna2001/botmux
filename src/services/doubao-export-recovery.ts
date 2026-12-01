@@ -29,6 +29,7 @@ export function commitDoubaoExportMode(dataDir: string, path: string): void {
 export function exportDoubaoSession(bin: string, sessionId: string, options: {
   cwd?: string; env?: NodeJS.ProcessEnv;
   targetIndex: number; rowCount: number;
+  targetQuerySha256?: string;
 }): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let directory: string | undefined;
@@ -105,7 +106,7 @@ export function exportDoubaoSession(bin: string, sessionId: string, options: {
             finish(new Error('doubao_export_unavailable')); return;
           }
         } catch { finish(new Error('doubao_export_unavailable')); return; }
-        try { finish(undefined, parseDoubaoExportFile(outputPath!, options.targetIndex)); }
+        try { finish(undefined, parseDoubaoExportFile(outputPath!, options.targetIndex, options.targetQuerySha256)); }
         catch (error) { finish(new Error(error instanceof Error && error.message === 'doubao_export_unavailable'
           ? 'doubao_export_unavailable' : 'doubao_export_invalid')); }
       });
@@ -155,6 +156,8 @@ export class DoubaoExportRecovery {
     now?: () => number;
     graceMs?: number;
     deadlineMs?: number;
+    frontier?: (view: DoubaoRecoveryView, turn: CodexPendingTurn) => DoubaoExportFrontier | undefined;
+    answer?: (frontier: DoubaoExportFrontier, exported: unknown) => string | undefined;
   }) { }
 
   async tick(): Promise<void> {
@@ -184,7 +187,7 @@ export class DoubaoExportRecovery {
         continue;
       }
       if (this.flight || now < wait.retryAt || now - wait.since < (this.hooks.graceMs ?? 5_000)) continue;
-      const frontier = doubaoExportFrontier(view.path, turn);
+      const frontier = this.hooks.frontier?.(view, turn) ?? doubaoExportFrontier(view.path, turn);
       if (!frontier || frontier.sessionId !== view.sessionId) continue;
       this.flight = true;
       wait.retryAt = now + 5_000;
@@ -195,9 +198,9 @@ export class DoubaoExportRecovery {
           || current.generation !== view.generation || current.quietKey !== view.quietKey
           || !current.turns.includes(turn) || turn.finalText !== undefined
           || turn.isLocal && current.syncLocalTurns !== true) continue;
-        const rechecked = doubaoExportFrontier(current.path, turn);
+        const rechecked = this.hooks.frontier?.(current, turn) ?? doubaoExportFrontier(current.path, turn);
         if (!rechecked || rechecked.assignmentHash !== frontier.assignmentHash || rechecked.index !== frontier.index) continue;
-        const answer = doubaoExportAnswer(frontier, exported);
+        const answer = this.hooks.answer ? this.hooks.answer(frontier, exported) : doubaoExportAnswer(frontier, exported);
         if (answer === undefined) continue;
         this.hooks.commitMode(view.path);
         this.hooks.settle(turn, answer);

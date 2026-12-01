@@ -63,7 +63,9 @@ function startScenario(options: { autoAck?: boolean } = {}) {
   mkdirSync(dataDir);
   const sessionId = randomUUID();
   const nativeId = '38452222222222222';
-  const systemDir = join(root, '.local', 'share', 'doubao_cli', 'agent_mode', '100', 'workspace',
+  const nativeRoot = process.platform === 'darwin'
+    ? join(root, 'Library', 'Application Support', 'doubao_cli') : join(root, '.local', 'share', 'doubao_cli');
+  const systemDir = join(nativeRoot, 'agent_mode', '100', 'workspace',
     '.sessions', nativeId, 'agents', 'main', 'system');
   mkdirSync(systemDir, { recursive: true });
   const assignment = join(systemDir, 'assignment.md');

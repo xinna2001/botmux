@@ -52,7 +52,7 @@ export function writeFakeDoubaoTui(dir: string, opts: {
 }): string {
   mkdirSync(opts.ctlDir, { recursive: true });
   const path = join(dir, 'fake-doubao.cjs');
-  writeFileSync(path, `#!/usr/bin/env node
+  writeFileSync(path, `#!${process.execPath}
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -61,11 +61,20 @@ const CTL = ${JSON.stringify(opts.ctlDir)};
 const INPUT_LOG = ${JSON.stringify(opts.inputLog)};
 const ASSIGNMENT = path.join(SYSTEM_DIR, 'assignment.md');
 const TRAJECTORY = path.join(SYSTEM_DIR, 'trajectory.jsonl');
+if (!process.argv.includes('--export') && !process.argv.includes('--list') && !fs.existsSync(path.join(CTL, 'no-native-directory'))) {
+  fs.mkdirSync(SYSTEM_DIR, { recursive: true });
+  if (!fs.existsSync(path.join(CTL, 'no-native-logs')) && !fs.existsSync(TRAJECTORY)) fs.writeFileSync(TRAJECTORY, '');
+}
 const ctl = name => path.join(CTL, name);
 const has = name => fs.existsSync(ctl(name));
 const read = name => { try { return fs.readFileSync(ctl(name), 'utf8').trim(); } catch { return ''; } };
 const appendJson = row => { if (!has('no-trajectory')) fs.appendFileSync(TRAJECTORY, JSON.stringify(row) + '\\n'); };
 const EXPORT = ctl('export.json');
+if (process.argv.includes('--list')) {
+  const sid = path.basename(path.dirname(path.dirname(path.dirname(SYSTEM_DIR))));
+  process.stdout.write(JSON.stringify({ is_error: false, result: { count: 1, sessions: [{ session_id: sid, cwd: process.cwd() }] } }));
+  return;
+}
 if (process.argv.includes('--hold-export-pipes')) { setInterval(() => {}, 100); return; }
 if (process.argv.includes('--export')) {
   const stdin = fs.fstatSync(0);
@@ -150,7 +159,9 @@ function pump() {
   setTimeout(() => {
     if (!turn || turn.n !== n) return;
     const section = () => fs.appendFileSync(ASSIGNMENT, '## [' + new Date().toISOString() + '] 需求\\n' + prompt + '\\n\\n');
-    if (has('row-first')) setTimeout(section, Number(read('row-first')) || 3000); else section();
+    if (!has('empty-assignment')) {
+      if (has('row-first')) setTimeout(section, Number(read('row-first')) || 3000); else section();
+    }
     exported.push({ query: prompt, response: '' });
     fs.writeFileSync(EXPORT, JSON.stringify(exported));
     if (has('export-only')) return;

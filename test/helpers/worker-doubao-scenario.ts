@@ -11,7 +11,7 @@ import { execFileSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { afterEach } from 'vitest';
 import { spawnTsScript } from './ts-runner.js';
 import { privateTmuxEnv } from './private-tmux-env.js';
@@ -51,7 +51,7 @@ afterEach(async () => {
 
 export const pause = (ms: number) => new Promise(done => setTimeout(done, ms));
 
-export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: number; fresh?: boolean; exportOnly?: boolean; backend?: 'tmux' | 'pty'; handoff?: boolean; localSync?: boolean } = {}) {
+export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: number; fresh?: boolean; exportOnly?: boolean; emptyAssignment?: boolean; noNativeLogs?: boolean; noNativeDirectory?: boolean; backend?: 'tmux' | 'pty'; handoff?: boolean; localSync?: boolean } = {}) {
   root = mkdtempSync(join(tmpdir(), 'doubao-late-start-'));
   const dataDir = join(root, 'data');
   mkdirSync(dataDir);
@@ -72,6 +72,17 @@ export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: num
   const fakeCli = writeFakeDoubaoTui(root, { systemDir, ctlDir, inputLog });
   writeFileSync(join(ctlDir, 'export.json'), JSON.stringify(opts.fresh ? [] : [{ query: 'Old prompt', response: 'Old answer' }]));
   if (opts.exportOnly) writeFileSync(join(ctlDir, 'export-only'), '');
+  if (opts.emptyAssignment) {
+    writeFileSync(join(ctlDir, 'empty-assignment'), '');
+    if (opts.fresh) rmSync(dirname(dirname(dirname(systemDir))), { recursive: true, force: true });
+    else unlinkSync(trajectory);
+  }
+  if (opts.noNativeLogs) writeFileSync(join(ctlDir, 'no-native-logs'), '');
+  if (opts.noNativeDirectory) {
+    writeFileSync(join(ctlDir, 'no-native-directory'), '');
+    writeFileSync(join(ctlDir, 'no-native-logs'), '');
+    rmSync(dirname(dirname(dirname(systemDir))), { recursive: true, force: true });
+  }
   if (opts.submitDelayMs) writeFileSync(join(ctlDir, 'submit-delay'), String(opts.submitDelayMs));
   if (opts.pasteDelayMs) writeFileSync(join(ctlDir, 'paste-delay'), String(opts.pasteDelayMs));
   // Unix socket paths are bounded; keep the private tmux dir short.
@@ -127,7 +138,7 @@ export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: num
   };
   const control = (name: string, content = '') => writeFileSync(join(ctlDir, name), content);
   const clear = (name: string) => { try { unlinkSync(join(ctlDir, name)); } catch { /* absent */ } };
-  const assignmentText = () => readFileSync(assignment, 'utf8');
+  const assignmentText = () => existsSync(assignment) ? readFileSync(assignment, 'utf8') : '';
   const pastes = (needle: string) => (existsSync(inputLog) ? readFileSync(inputLog, 'utf8') : '')
     .split('\n').filter(Boolean).map(line => JSON.parse(line).data as string)
     .join('').split(needle).length - 1;

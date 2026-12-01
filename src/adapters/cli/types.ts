@@ -77,6 +77,7 @@ export type SubmitRecheckResult = boolean | {
    *  (see the Codex adapter). A candidate, never a binding: callers may use it
    *  only after independently proving the observed CLI process owns it. */
   unprovenCliSessionId?: string;
+  doubaoCaptureProofPath?: string;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -121,6 +122,17 @@ export interface WriteInputContext {
    *  and its Enter — so the key would answer that page instead of submitting?
    *  See TraeX's writeInput for how an adapter honours it. */
   submitGuard?: SubmitGuard;
+  /** Worker-frozen ownership for a durable Doubao submit. Never inferred from
+   * ambient CLI environment or from a subsequently discovered answer. */
+  doubaoCapture?: {
+    dataDir: string;
+    workingDir?: string;
+    sessionId: string;
+    generation: string;
+    pid: number;
+    procStart: string;
+    current: () => boolean;
+  };
 }
 
 export interface SubmitGuard {
@@ -611,6 +623,7 @@ export interface CliAdapter {
     ownershipProven?: boolean;
     /** Not-yet-owned session id candidate; see SubmitRecheckResult. */
     unprovenCliSessionId?: string;
+    doubaoCaptureProofPath?: string;
     submissionDisposition?: RunnerSubmissionDisposition;
     /** Non-transient reason when the adapter knows submission is impossible
      *  without waiting for transcript confirmation (for example an unsupported
